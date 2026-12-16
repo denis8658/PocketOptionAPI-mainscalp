@@ -5,6 +5,7 @@ Expõe a API PocketOption como endpoints REST para consumo externo
 
 from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pocketoptionapi_async.tick_stream import register_tick_stream
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Optional, List, Dict, Any
 import asyncio
@@ -749,6 +750,9 @@ async def get_client() -> AsyncPocketOptionClient:
     """Dependência para obter cliente conectado"""
     return await client_manager.ensure_connected()
 
+
+# Relay somente leitura de eventos de tick; nenhuma alteração em rotas REST.
+register_tick_stream(app, get_client)
 
 # ==================== ENDPOINTS ====================
 
