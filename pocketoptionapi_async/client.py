@@ -12,6 +12,7 @@ from collections import defaultdict
 import pandas as pd
 from loguru import logger
 
+from .ticks import extract_ticks
 from .monitoring import error_monitor, health_checker, ErrorCategory, ErrorSeverity
 from .websocket_client import AsyncWebSocketClient
 from .models import (
@@ -576,7 +577,6 @@ class AsyncPocketOptionClient:
                 # Cache results
                 cache_key = f"{asset}_{timeframe_seconds}"
                 self._candles_cache[cache_key] = candles
-                self._update_tick_from_candles(asset, timeframe_seconds, candles)
 
                 logger.info(f"Retrieved {len(candles)} candles for {asset}")
                 return candles
@@ -1351,12 +1351,21 @@ class AsyncPocketOptionClient:
         if self.enable_logging:
             logger.debug(f"📡 Stream update: {data}")
 
-        if isinstance(data, list):
-            self._last_stream_update = {"data": data}
-            self._update_tick_cache_from_stream_list(data)
-        elif isinstance(data, dict):
-            self._last_stream_update = data
-            self._update_tick_cache_from_stream(data)
+        for tick in extract_ticks(data):
+            asset, ts, price = tick["asset"], tick["t"], tick["p"]
+            previous = self._tick_cache.get(asset)
+            if previous and (ts < previous["timestamp"] or
+                             (ts == previous["timestamp"] and price == previous["price"])):
+                continue
+            received_at = datetime.now()
+            self._tick_cache[asset] = {
+                "asset": asset, "timestamp": ts, "price": price,
+                "time": datetime.fromtimestamp(ts).isoformat(),
+                "source": "stream", "timeframe": None,
+                "received_at": received_at.isoformat(),
+                "age_seconds": max(0.0, received_at.timestamp() - ts),
+            }
+            self._last_stream_update = data if isinstance(data, dict) else {"data": data}
 
         # Check if this is candle data from changeSymbol subscription
         if isinstance(data, dict) and "asset" in data and "period" in data and ("candles" in data or "data" in data):
@@ -1365,119 +1374,12 @@ class AsyncPocketOptionClient:
         await self._emit_event("stream_update", data)
 
     async def _on_history_update(self, data: Dict[str, Any]) -> None:
-        """Handle incremental history updates as live market data."""
-        if self.enable_logging:
-            logger.debug(f"History update: {data}")
-
-        if isinstance(data, list):
-            self._last_stream_update = {"data": data}
-            self._update_tick_cache_from_stream_list(data)
-        elif isinstance(data, dict):
-            self._last_stream_update = data
-            self._update_tick_cache_from_stream(data)
-
-            if "asset" in data and "period" in data and ("candles" in data or "data" in data):
-                await self._handle_candles_stream(data)
-
+        """Keep historical prices separate from the live quote cache."""
+        if isinstance(data, dict) and "asset" in data and "period" in data and (
+            "candles" in data or "data" in data
+        ):
+            await self._handle_candles_stream(data)
         await self._emit_event("history_update", data)
-
-    def _update_tick_from_candles(self, asset: str, timeframe: int, candles: List[Candle]) -> None:
-        """Use the latest candle close as the latest known market tick."""
-        if not candles:
-            return
-
-        last_candle = max(candles, key=lambda candle: candle.timestamp)
-        received_at = datetime.now()
-        self._tick_cache[asset] = {
-            "asset": asset,
-            "price": last_candle.close,
-            "timestamp": int(last_candle.timestamp.timestamp()),
-            "time": last_candle.timestamp.isoformat(),
-            "source": "candles",
-            "timeframe": timeframe,
-            "received_at": received_at.isoformat(),
-            "age_seconds": max(
-                0, int(received_at.timestamp()) - int(last_candle.timestamp.timestamp())
-            ),
-        }
-
-    def _update_tick_cache_from_stream(self, data: Dict[str, Any]) -> None:
-        """Extract the latest price from stream payloads when available."""
-        asset = data.get("asset") or data.get("symbol") or data.get("active")
-        if not asset:
-            return
-
-        price = self._first_present(data, "price", "rate", "value", "close")
-        timestamp = self._first_present(data, "timestamp", "time") or int(time.time())
-
-        candle_data = data.get("data") or data.get("candles") or data.get("history")
-        if isinstance(candle_data, list) and candle_data:
-            last_item = candle_data[-1]
-            if isinstance(last_item, dict):
-                item_price = self._first_present(last_item, "close", "price", "rate")
-                price = item_price if item_price is not None else price
-                timestamp = self._first_present(last_item, "time", "timestamp") or timestamp
-            elif isinstance(last_item, (list, tuple)) and len(last_item) >= 2:
-                timestamp = last_item[0]
-                price = last_item[2] if len(last_item) >= 3 else last_item[1]
-
-        if price is None:
-            return
-
-        try:
-            timestamp_int = self._normalize_unix_seconds(timestamp)
-            received_at = datetime.now()
-            self._tick_cache[str(asset)] = {
-                "asset": str(asset),
-                "price": float(price),
-                "timestamp": timestamp_int,
-                "time": datetime.fromtimestamp(timestamp_int).isoformat(),
-                "source": "stream",
-                "timeframe": data.get("period"),
-                "received_at": received_at.isoformat(),
-                "age_seconds": max(0, int(received_at.timestamp()) - timestamp_int),
-            }
-        except Exception as e:
-            if self.enable_logging:
-                logger.debug(f"Could not update tick cache from stream: {e}")
-
-    def _update_tick_cache_from_stream_list(self, data: List[Any]) -> None:
-        """Extract ticks from PocketOption stream arrays: [asset, timestamp, price]."""
-        for item in data:
-            if not isinstance(item, (list, tuple)) or len(item) < 3:
-                continue
-
-            asset, timestamp, price = item[0], item[1], item[2]
-            try:
-                timestamp_int = self._normalize_unix_seconds(timestamp)
-                received_at = datetime.now()
-                self._tick_cache[str(asset)] = {
-                    "asset": str(asset),
-                    "price": float(price),
-                    "timestamp": timestamp_int,
-                    "time": datetime.fromtimestamp(timestamp_int).isoformat(),
-                    "source": "stream",
-                    "timeframe": None,
-                    "received_at": received_at.isoformat(),
-                    "age_seconds": max(0, int(received_at.timestamp()) - timestamp_int),
-                }
-            except Exception as e:
-                if self.enable_logging:
-                    logger.debug(f"Could not update tick cache from stream list: {e}")
-
-    @staticmethod
-    def _first_present(data: Dict[str, Any], *keys: str) -> Any:
-        for key in keys:
-            if key in data and data[key] is not None:
-                return data[key]
-        return None
-
-    @staticmethod
-    def _normalize_unix_seconds(value: Any) -> int:
-        timestamp = int(float(value))
-        if timestamp > 10_000_000_000:
-            timestamp = int(timestamp / 1000)
-        return timestamp
 
     async def _on_candles_received(self, data: Dict[str, Any]) -> None:
         """Handle candles data received"""
@@ -1527,7 +1429,6 @@ class AsyncPocketOptionClient:
             candles = self._parse_stream_candles(data, asset, int(period))
             if candles:
                 self._candles_cache[f"{asset}_{period}"] = candles
-                self._update_tick_from_candles(asset, int(period), candles)
             if self.enable_logging:
                 logger.info(f"🕯️ Processing candle stream for {asset} ({period}s)")
             if hasattr(self, "_candle_requests") and request_id in self._candle_requests:
@@ -1644,7 +1545,7 @@ class AsyncPocketOptionClient:
                         await self._on_order_closed(event_data)
                     elif event_type in {"stream_update", "updateStream"}:
                         await self._on_stream_update(event_data)
-                    elif event_type in {"history_update", "updateHistoryNew"}:
+                    elif event_type in {"history_update", "updateHistoryNew", "updateHistoryNewFast"}:
                         await self._on_history_update(event_data)
                     elif event_type == "loadHistoryPeriod":
                         await self._on_candles_received(event_data)
