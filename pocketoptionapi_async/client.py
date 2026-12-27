@@ -13,6 +13,7 @@ import pandas as pd
 from loguru import logger
 
 from .ticks import extract_ticks
+from .history import MarketHistory
 from .monitoring import error_monitor, health_checker, ErrorCategory, ErrorSeverity
 from .websocket_client import AsyncWebSocketClient
 from .models import (
@@ -106,6 +107,7 @@ class AsyncPocketOptionClient:
         self._event_callbacks: Dict[str, List[Callable]] = defaultdict(list)
         self._payout_cache: Dict[str, Optional[float]] = {}  # Cache for payout data
         self._asset_info: Dict[str, Any] = {}  # Store asset information from payout messages
+        self.market_history = MarketHistory()
         self._tick_cache: Dict[str, Dict[str, Any]] = {}  # Last known price by asset
         self._last_stream_update: Optional[Dict[str, Any]] = None
         self._authenticated = False
@@ -1353,6 +1355,7 @@ class AsyncPocketOptionClient:
 
         for tick in extract_ticks(data):
             asset, ts, price = tick["asset"], tick["t"], tick["p"]
+            self.market_history.record(asset, ts, price)
             previous = self._tick_cache.get(asset)
             if previous and (ts < previous["timestamp"] or
                              (ts == previous["timestamp"] and price == previous["price"])):
@@ -1375,6 +1378,7 @@ class AsyncPocketOptionClient:
 
     async def _on_history_update(self, data: Dict[str, Any]) -> None:
         """Keep historical prices separate from the live quote cache."""
+        self.market_history.ingest(data)
         if isinstance(data, dict) and "asset" in data and "period" in data and (
             "candles" in data or "data" in data
         ):
@@ -1414,6 +1418,8 @@ class AsyncPocketOptionClient:
 
     async def _on_disconnected(self, data: Dict[str, Any]) -> None:
         """Handle disconnection event"""
+        self._tick_cache.clear()
+        self.market_history = MarketHistory()
         if self.enable_logging:
             logger.warning("Disconnected from PocketOption")
         await self._emit_event("disconnected", data)

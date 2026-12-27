@@ -751,7 +751,7 @@ async def get_client() -> AsyncPocketOptionClient:
     return await client_manager.ensure_connected()
 
 
-# Relay somente leitura de eventos de tick; nenhuma alteração em rotas REST.
+# Streaming, consulta por ativo e histórico compartilham o mesmo cliente.
 register_tick_stream(app, get_client)
 
 # ==================== ENDPOINTS ====================
@@ -1129,32 +1129,6 @@ async def get_ticks(client: AsyncPocketOptionClient = Depends(get_client)):
         "count": len(client.get_latest_ticks()),
         "timestamp": datetime.now().isoformat(),
     }
-
-
-@app.get("/api/ticks/{asset}", tags=["Market Data"], response_model=Dict[str, Any])
-async def get_tick(
-    asset: str,
-    wait_timeout: float = Query(default=3.0, ge=0.0, le=10.0),
-    client: AsyncPocketOptionClient = Depends(get_client),
-):
-    """Obtém o último tick/preço conhecido de um ativo."""
-    tick = client.get_latest_tick(asset)
-    if not tick:
-        try:
-            tick = await client.subscribe_ticks(asset, wait_timeout=wait_timeout)
-        except InvalidParameterError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except ConnectionError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if not tick:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                f"A assinatura de {asset} foi enviada, mas nenhum tick chegou em "
-                f"{wait_timeout:g}s. Verifique o gateway WebSocket e se o ativo esta aberto."
-            ),
-        )
-    return tick
 
 
 @app.get("/api/market/cache", tags=["Market Data"], response_model=Dict[str, Any])
