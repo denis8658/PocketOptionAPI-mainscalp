@@ -35,7 +35,11 @@ def register_tick_stream(app: FastAPI, get_client):
         def needs_history():
             return include_candles and (refresh or key not in cache.entries)
 
-        if needs_history() or not client.get_latest_tick(asset):
+        def repair_needed():
+            return (include_candles and not (active["count"] and active["asset"] != asset)
+                    and cache.needs_repair(key))
+
+        if needs_history() or not client.get_latest_tick(asset) or repair_needed():
             async with lock:
                 if needs_history() or not client.get_latest_tick(asset):
                     if active["count"] and active["asset"] != asset:
@@ -50,6 +54,8 @@ def register_tick_stream(app: FastAPI, get_client):
                         raise HTTPException(504, "Tempo esgotado ao solicitar dados.") from None
                     except Exception:
                         raise HTTPException(503, "Falha ao assinar o ativo.") from None
+                elif repair_needed():
+                    await cache.repair(client, key)
         deadline = time.monotonic() + wait_timeout
         while True:
             tick = client.get_latest_tick(asset)
@@ -64,7 +70,7 @@ def register_tick_stream(app: FastAPI, get_client):
                              limit: int = Query(2000, ge=1, le=10000),
                              before: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
                              refresh: bool = False):
-        """Ticks e velas nativos em ordem crescente. Limite por série.
+        """Ticks e velas com atualizações ao vivo em ordem crescente. Limite por série.
         before filtra o cache por timestamp Unix em segundos (exclusivo).
         refresh solicita novo lote à corretora. O cache é por sessão e período.
         """
@@ -78,14 +84,20 @@ def register_tick_stream(app: FastAPI, get_client):
         if not client.is_authenticated:
             raise HTTPException(503, "Sessão indisponível.")
         cache = client.market_history
-        if not refresh:
-            result = cache.read(key, limit, before)
-            if result is not None:
-                return result
+        def cached():
+            return (not refresh and key in cache.entries and
+                    (before is not None or (active["count"] and active["asset"] != asset)
+                     or not cache.needs_repair(key)))
+        if cached():
+            return cache.read(key, limit, before)
         async with lock:
-            if not refresh:
+            if cached():
+                return cache.read(key, limit, before)
+            if not refresh and key in cache.entries:
+                ok = await cache.repair(client, key)
                 result = cache.read(key, limit, before)
                 if result is not None:
+                    result["repair_received"] = ok
                     return result
             if active["count"] and active["asset"] != asset:
                 raise HTTPException(409, "Outro ativo está em streaming. Use o cache ou pause o fluxo.")

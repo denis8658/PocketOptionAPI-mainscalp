@@ -136,3 +136,65 @@ class HistoryTests(unittest.TestCase):
 
     def test_no_live_tick(self):
         self.assertEqual(self.api.get("/api/ticks/"+ASSET+"?wait_timeout=0").status_code, 404)
+
+    def test_continuous(self):
+        cache = self.broker.market_history
+        cache.ingest(dict(asset=ASSET, period=5, history=[[100.125, 2], [101, 3]]))
+        for t, p in [(101, 3), (103, 4), (102, 1), (104, 2), (105.125, 6)]:
+            self.quote(t, p)
+        data = self.api.get(PATH).json()
+        self.assertEqual(len(data["ticks"]), 6)
+        self.assertEqual(data["as_of"], 105.125)
+        self.assertEqual(data["candles"], self.api.get("/api/ticks/"+ASSET+"?limit=2").json()["candles"])
+        self.assertEqual(data["candles"][0]["low"], 1)
+        self.assertFalse(self.broker.calls)
+        self.assertEqual(len(self.api.get(PATH+"?before=105").json()["candles"]), 1)
+
+    def test_backfill(self):
+        cache = self.broker.market_history
+        cache.ingest(dict(asset=ASSET, period=5, history=[[100, 2]]))
+        self.quote(110, 6)
+        async def repair(asset, timeframe, wait_timeout):
+            self.broker.calls.append(asset)
+            cache.ingest(dict(asset=asset, period=timeframe, history=[[t, 2] for t in range(100,110)]))
+        self.broker.subscribe_ticks = repair
+        data = self.api.get(PATH).json()
+        self.assertTrue(data["repair_received"])
+        self.assertEqual(data["tick_gaps"], [])
+        self.assertEqual(data["candle_gaps"], [])
+        self.assertEqual(len(data["ticks"]), 11)
+        self.assertEqual(len(data["candles"]), 3)
+        self.assertEqual(self.broker.calls, [ASSET])
+
+    def test_unavailable(self):
+        cache = self.broker.market_history
+        cache.ingest(dict(asset=ASSET, period=5, history=[[100, 2]]))
+        self.quote(110, 6)
+        async def offline(*args, **kwargs):
+            self.broker.calls.append(1)
+            raise asyncio.TimeoutError
+        self.broker.subscribe_ticks = offline
+        self.assertEqual(self.api.get("/api/ticks/"+ASSET+"?limit=3").json()["missing_intervals"], [105])
+        data = self.api.get(PATH).json()
+        self.assertEqual(data["tick_gaps"], [[100,110]])
+        self.assertEqual(data["candle_gaps"], [[105,110]])
+        self.assertEqual(len(self.broker.calls), 1)
+
+    def test_inactivity(self):
+        cache = self.broker.market_history
+        cache.ingest(DATA)
+        cache.snapshot_time[ASSET,5] -= 15
+        self.assertTrue(self.api.get(PATH+"?before=1795928510").json()["stale"])
+        self.assertFalse(self.broker.calls)
+        self.assertFalse(self.api.get(PATH).json()["stale"])
+        self.assertEqual(len(self.broker.calls), 1)
+
+    def test_overlapping_native_and_live(self):
+        cache = self.broker.market_history
+        cache.ingest(dict(asset=ASSET, period=5, history=[[100.1, 2], [102, 3]],
+                          candles=[[100, 2, 4, 5, 1]]))
+        self.quote(103.5, 3)
+        self.quote(105, 6)
+        data = self.api.get(PATH).json()
+        self.assertEqual(data["candles"][0], dict(t=100, open=2, close=4, high=5, low=1))
+        self.assertEqual(data["candles"][1]["close"], 6)
