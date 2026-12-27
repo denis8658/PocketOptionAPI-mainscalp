@@ -90,7 +90,7 @@ class MarketHistory:
             if bucket not in bars:
                 bars[bucket] = dict(t=bucket, open=p, high=p, low=p, close=p,
                                     source="ticks", closed=bucket < current, tick_count=1)
-            elif bars[bucket]["source"] == "ticks":
+            elif bars[bucket].get("source") == "ticks":
                 bar = bars[bucket]
                 bar["close"] = p
                 bar["high"] = max(bar["high"], p)
