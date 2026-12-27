@@ -4,6 +4,9 @@ from collections import deque
 import re
 import time
 from .ticks import extract_ticks
+from .constants import ASSETS
+from fastapi import Depends, HTTPException, Query
+from typing import Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 ASSET_PATTERN = re.compile(r"^[A-Za-z0-9_#-]{1,40}$")
@@ -15,6 +18,88 @@ def register_tick_stream(app: FastAPI, get_client):
     """Add a read-only route; use the existing logged-in client, not a new broker session."""
     active = {"asset": None, "count": 0, "subscribed_client": None}
     lock = asyncio.Lock()
+
+    @app.get("/api/ticks/{asset}", tags=["Market Data"])
+    async def get_tick(asset: str, wait_timeout: float = Query(3.0, ge=0, le=10),
+                       period: int = Query(5, ge=1, le=86400),
+                       limit: int = Query(100, ge=1, le=2000),
+                       include_candles: bool = True, refresh: bool = False,
+                       client=Depends(get_client)):
+        """Último tick e velas do mesmo ativo até o timestamp do tick.
+        limit conta intervalos, incluindo a vela em formação. Horários Unix em segundos.
+        """
+        if asset not in ASSETS:
+            raise HTTPException(400, "Ativo inválido.")
+        cache = client.market_history
+        key = asset, period
+        def needs_history():
+            return include_candles and (refresh or key not in cache.entries)
+
+        if needs_history() or not client.get_latest_tick(asset):
+            async with lock:
+                if needs_history() or not client.get_latest_tick(asset):
+                    if active["count"] and active["asset"] != asset:
+                        raise HTTPException(409, "Outro ativo está em streaming.")
+                    try:
+                        if needs_history():
+                            await cache.request(client, key)
+                        else:
+                            await asyncio.wait_for(client.subscribe_ticks(
+                                asset, timeframe=period, wait_timeout=0), 8)
+                    except asyncio.TimeoutError:
+                        raise HTTPException(504, "Tempo esgotado ao solicitar dados.") from None
+                    except Exception:
+                        raise HTTPException(503, "Falha ao assinar o ativo.") from None
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            tick = client.get_latest_tick(asset)
+            if tick:
+                return cache.synchronized(tick, period, limit) if include_candles else tick
+            if time.monotonic() >= deadline:
+                raise HTTPException(404, "Nenhum tick recebido no prazo.")
+            await asyncio.sleep(0.05)
+
+    @app.get("/api/history/{asset}", tags=["Market Data"])
+    async def market_history(asset: str, period: int = Query(5, ge=1, le=86400),
+                             limit: int = Query(2000, ge=1, le=10000),
+                             before: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
+                             refresh: bool = False):
+        """Ticks e velas nativos em ordem crescente. Limite por série.
+        before filtra o cache por timestamp Unix em segundos (exclusivo).
+        refresh solicita novo lote à corretora. O cache é por sessão e período.
+        """
+        if not ASSET_PATTERN.fullmatch(asset) or asset not in ASSETS:
+            raise HTTPException(422, "Ativo inválido.")
+        key = asset, period
+        try:
+            client = await asyncio.wait_for(get_client(), 20)
+        except Exception:
+            raise HTTPException(503, "Cliente indisponível.") from None
+        if not client.is_authenticated:
+            raise HTTPException(503, "Sessão indisponível.")
+        cache = client.market_history
+        if not refresh:
+            result = cache.read(key, limit, before)
+            if result is not None:
+                return result
+        async with lock:
+            if not refresh:
+                result = cache.read(key, limit, before)
+                if result is not None:
+                    return result
+            if active["count"] and active["asset"] != asset:
+                raise HTTPException(409, "Outro ativo está em streaming. Use o cache ou pause o fluxo.")
+            try:
+                await cache.request(client, key)
+            except asyncio.TimeoutError:
+                raise HTTPException(504, "Histórico não recebido em 10 segundos.") from None
+            except Exception:
+                raise HTTPException(502, "Falha na solicitação do histórico.") from None
+            result = cache.read(key, limit, before)
+            if result is None:
+                raise HTTPException(502, "Lote indisponível.")
+            return result
+
 
     @app.get("/api/stream/info", tags=["Market Data"])
     async def stream_info():
