@@ -188,3 +188,13 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(self.broker.calls)
         self.assertFalse(self.api.get(PATH).json()["stale"])
         self.assertEqual(len(self.broker.calls), 1)
+
+    def test_overlapping_native_and_live(self):
+        cache = self.broker.market_history
+        cache.ingest(dict(asset=ASSET, period=5, history=[[100.1, 2], [102, 3]],
+                          candles=[[100, 2, 4, 5, 1]]))
+        self.quote(103.5, 3)
+        self.quote(105, 6)
+        data = self.api.get(PATH).json()
+        self.assertEqual(data["candles"][0], dict(t=100, open=2, close=4, high=5, low=1))
+        self.assertEqual(data["candles"][1]["close"], 6)
